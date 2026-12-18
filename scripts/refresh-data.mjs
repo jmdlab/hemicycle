@@ -38,6 +38,7 @@ import { SOURCES, NO_CACHE, freshUrl, isNewer } from '../server/data/sources.mjs
 const argv = new Set(process.argv.slice(2));
 const FORCE = argv.has('--force');
 const SKIP_DOWNLOAD = argv.has('--skip-download');
+const PART_DEADLINE_MS = 12 * 60_000; // whole run, all archives: under daily.mjs's 15-min step timeout
 const QUIET = argv.has('--quiet');
 
 const t0 = Date.now();
@@ -75,21 +76,49 @@ async function sync(source, manifest) {
     }
   }
 
-  // The AN host drops long downloads mid-transfer: resume with byte ranges instead of one fetch.
+  // The AN host drops and stalls long downloads: resume with byte ranges instead of one fetch, and keep
+  // what arrived on disk (<file>.part + .part.json) when a run fails, so the next poll resumes from there.
+  const partFile = `${dest}.part`;
+  const partMeta = `${dest}.part.json`;
+  let resumeFrom = null;
+  try {
+    const meta = JSON.parse(fs.readFileSync(partMeta, 'utf8'));
+    const buf = fs.readFileSync(partFile);
+    if (meta.validator && buf.length === meta.bytes) resumeFrom = { ...meta, buf };
+  } catch {
+    /* no partial download kept */
+  }
   let older = null;
-  const dl = await downloadResumable(() => freshUrl(source.url), {
-    headers: NO_CACHE,
-    log: (m) => log(`  · ${source.file}: ${m}`),
-    // A cache node can still hand back an older copy than the one on disk: keep ours.
-    accept: (res) => {
-      const got = { etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') };
-      if (exists && cached && !FORCE && !isNewer(got, cached) && got.etag !== cached.etag) {
-        older = got;
-        return false;
-      }
-      return true;
-    },
-  });
+  let dl;
+  try {
+    dl = await downloadResumable(() => freshUrl(source.url), {
+      headers: NO_CACHE,
+      resumeFrom,
+      // Under daily.mjs's 15-min step timeout, so a slow host ends in a clean failure that keeps the bytes.
+      deadlineMs: Math.max(60_000, PART_DEADLINE_MS - (Date.now() - t0)),
+      log: (m) => log(`  · ${source.file}: ${m}`),
+      // A cache node can still hand back an older copy than the one on disk: keep ours.
+      accept: (res) => {
+        const got = { etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') };
+        if (exists && cached && !FORCE && !isNewer(got, cached) && got.etag !== cached.etag) {
+          older = got;
+          return false;
+        }
+        return true;
+      },
+    });
+  } catch (err) {
+    if (err.partial) {
+      const { buf, ...meta } = err.partial;
+      fs.writeFileSync(`${partFile}.tmp-${process.pid}`, buf);
+      fs.renameSync(`${partFile}.tmp-${process.pid}`, partFile);
+      fs.writeFileSync(partMeta, JSON.stringify({ ...meta, bytes: buf.length, savedAt: new Date().toISOString() }));
+      console.error(`  · ${source.file}: ${(buf.length / 1048576).toFixed(1)} Mo gardés pour la prochaine reprise`);
+    }
+    throw err;
+  }
+  fs.rmSync(partFile, { force: true });
+  fs.rmSync(partMeta, { force: true });
   if (!dl.buf) {
     log(`  · ${source.file}: copie servie plus ancienne (${older?.lastModified}) que la nôtre (${cached.lastModified}), gardée`);
     return { ...cached, changed: false, path: dest };

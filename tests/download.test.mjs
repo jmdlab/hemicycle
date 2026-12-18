@@ -104,3 +104,86 @@ test('a body that arrives whole needs one request', async () => {
     srv.close();
   }
 });
+
+/** Like flakyServer, but each response sends `cut` bytes and then hangs with the socket open (the Dec 2026 stalls). */
+function stallingServer({ body, etag = '"v1"', cut = 40_000 }) {
+  const state = { requests: 0, sockets: new Set() };
+  const srv = http.createServer((req, res) => {
+    state.requests++;
+    state.sockets.add(res.socket);
+    const m = /^bytes=(\d+)-$/.exec(req.headers.range || '');
+    const start = m && req.headers['if-range'] === etag ? Number(m[1]) : 0;
+    const part = body.subarray(start);
+    const headers = { ETag: etag, 'Content-Length': part.length };
+    if (start > 0) {
+      headers['Content-Range'] = `bytes ${start}-${body.length - 1}/${body.length}`;
+      res.writeHead(206, headers);
+    } else res.writeHead(200, headers);
+    if (part.length <= cut) res.end(part);
+    else res.write(part.subarray(0, cut)); // then nothing, connection left open
+  });
+  const close = () => {
+    for (const s of state.sockets) s.destroy();
+    srv.close();
+  };
+  return new Promise((r) => srv.listen(0, '127.0.0.1', () => r({ close, state, url: `http://127.0.0.1:${srv.address().port}/f.zip` })));
+}
+
+test('a stalled transfer is aborted and resumed instead of hanging', async () => {
+  const body = crypto.randomBytes(200_000);
+  const { close, state, url } = await stallingServer({ body });
+  try {
+    const got = await downloadResumable(url, { backoffMs: 1, stallMs: 150 });
+    assert.ok(got.buf.equals(body));
+    assert.ok(state.requests >= 5, `expected resumes after stalls, got ${state.requests}`);
+  } finally {
+    close();
+  }
+});
+
+test('attempts that bring new bytes do not use up the budget', async () => {
+  const body = crypto.randomBytes(300_000);
+  const { srv, state, url } = await flakyServer({ body, cut: 20_000 }); // 15 cuts, budget of 3
+  try {
+    const got = await downloadResumable(url, { attempts: 3, backoffMs: 1 });
+    assert.ok(got.buf.equals(body));
+    assert.ok(state.requests > 3);
+  } finally {
+    srv.close();
+  }
+});
+
+test('a failed call hands back its bytes and the next call resumes from them', async () => {
+  const body = crypto.randomBytes(300_000);
+  const { srv, state, url } = await flakyServer({ body, cut: 50_000 });
+  try {
+    const err = await downloadResumable(url, { backoffMs: 1, deadlineMs: 0 }).catch((e) => e);
+    assert.match(err.message, /échéance/);
+    assert.ok(err.partial && err.partial.buf.length === 50_000, 'first request kept');
+    assert.equal(err.partial.validator, '"v1"');
+    assert.equal(err.partial.total, body.length);
+    assert.ok(err.partial.buf.equals(body.subarray(0, 50_000)));
+    state.requests = 0;
+    const got = await downloadResumable(url, { backoffMs: 1, resumeFrom: err.partial });
+    assert.ok(got.buf.equals(body));
+    assert.equal(state.requests, 5, 'resumed at 50 000, not from zero');
+  } finally {
+    srv.close();
+  }
+});
+
+test('kept bytes of an older version are dropped when the file changed', async () => {
+  const v1 = crypto.randomBytes(100_000);
+  const v2 = crypto.randomBytes(80_000);
+  const { srv, url } = await flakyServer({ body: v2, etag: '"v2"', cut: 1_000_000 });
+  try {
+    const got = await downloadResumable(url, {
+      backoffMs: 1,
+      resumeFrom: { buf: v1.subarray(0, 30_000), validator: '"v1"', total: v1.length },
+    });
+    assert.ok(got.buf.equals(v2));
+    assert.equal(got.etag, '"v2"');
+  } finally {
+    srv.close();
+  }
+});

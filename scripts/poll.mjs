@@ -52,6 +52,18 @@ async function head(source) {
 /** A change = the AN serves a copy newer than ours (a stale cache node is not a change). */
 export const isChanged = isNewer;
 
+/**
+ * Summary of a failed daily.mjs run for poll.log. The real cause (« ✗ … Error: … ») used to sit behind progress lines
+ * (« · … Mo gardés ») and be cut at 400 chars, so a stalled AN download could not be told from a restart (18/12).
+ * Error lines come first, in full up to `max`; the last other line follows if there is room.
+ */
+export function failureSummary(output, max = 900) {
+  const lines = String(output || '').trim().split('\n').map((l) => l.trim()).filter(Boolean);
+  const errors = lines.filter((l) => /✗|Error/.test(l));
+  const others = lines.filter((l) => !errors.includes(l)).slice(-1);
+  return [...errors.slice(-4), ...others].join(' | ').slice(0, max);
+}
+
 /** Numbers of the normalised scrutins on disk. */
 function numerosOnDisk() {
   const out = new Set();
@@ -117,8 +129,7 @@ async function main() {
     log(`  ${last}`);
   } catch (err) {
     ok = false;
-    const tail = `${err.stdout || ''}${err.stderr || ''}`.trim().split('\n').slice(-3).join(' | ');
-    log(`✗ daily.mjs en échec : ${tail.slice(0, 400) || err.message}`);
+    log(`✗ daily.mjs en échec : ${failureSummary(`${err.stdout || ''}${err.stderr || ''}`) || err.message}`);
   }
 
   const built = readJson(PATHS.cacheManifest, {}).scrutins?.lastModified || null;

@@ -12,6 +12,11 @@
  * resumed, only attempts that bring no new bytes count against the budget, `deadlineMs` bounds the whole call,
  * and a failure hands back what arrived (`err.partial`) so the caller can keep it and resume on its next run
  * (`resumeFrom`).
+ *
+ * 21/12: a partial kept from a previous run (18.7 of 30.9 Mo) got no byte back for four runs in a row (~1 h) while
+ * the AN served a new copy. Ranged resumes from an old offset are the one path never retried from zero, so after
+ * `freshAfter` fruitless attempts on a kept partial, one request goes out without Range; if that does no better,
+ * the larger set of bytes is the one handed back.
  */
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -40,6 +45,7 @@ export async function downloadResumable(url, opts = {}) {
     stallMs = 30_000,
     deadlineMs = Infinity,
     resumeFrom = null,
+    freshAfter = 6,
     accept,
     fetchImpl = fetch,
     log = () => {},
@@ -66,8 +72,15 @@ export async function downloadResumable(url, opts = {}) {
   let best = have; // high-water mark: an attempt counts against the budget only if it doesn't pass it
   let idle = 0; // consecutive attempts without new bytes
   let n = 0;
+  // Bytes handed over by an earlier run: kept aside until this run does better, so a fresh try never loses them.
+  let kept = resumeFrom?.buf?.length && resumeFrom.validator ? { buf: resumeFrom.buf, validator, total, etag, lastModified } : null;
+  let freshTried = false;
 
-  const partial = () => (have > 0 && validator ? { buf: Buffer.concat(chunks, have), validator, total, etag, lastModified } : null);
+  const partial = () => {
+    const cur = have > 0 && validator ? { buf: Buffer.concat(chunks, have), validator, total, etag, lastModified } : null;
+    if (kept && (!cur || (cur.validator === kept.validator && cur.buf.length < kept.buf.length))) return kept;
+    return cur;
+  };
   const fail = (msg) => Object.assign(new Error(msg), { partial: partial() });
 
   while (idle < attempts) {
@@ -78,7 +91,13 @@ export async function downloadResumable(url, opts = {}) {
     n++;
     idle++;
     const h = { ...headers };
-    if (have > 0 && validator) {
+    // A kept partial that brought nothing for `freshAfter` attempts: one request from zero, in case the range path is the stuck one.
+    const fresh = kept && !freshTried && idle > freshAfter && best === kept.buf.length;
+    if (fresh) {
+      freshTried = true;
+      log(`tentative ${n} : rien reçu depuis ${(have / 1048576).toFixed(1)} Mo gardés, essai depuis zéro`);
+    }
+    if (have > 0 && validator && !fresh) {
       h.Range = `bytes=${have}-`;
       h['If-Range'] = validator;
     }

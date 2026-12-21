@@ -17,6 +17,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import fssync from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { stepFailure } from '../server/data/step-failure.mjs';
 
 const execFileP = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -34,10 +35,11 @@ async function step(name, script, args = [], timeout = 900_000) {
     log(`✓ ${name} (${((Date.now() - t0) / 1000).toFixed(0)}s) ${last}`);
     return true;
   } catch (e) {
-    log(`✗ ${name} — ${String(e.message).slice(0, 200)}`);
+    log(`✗ ${name} — ${stepFailure(e)}`);
     return false;
   }
 }
+
 
 log('— pipeline quotidienne —');
 

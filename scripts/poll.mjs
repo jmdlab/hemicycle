@@ -57,7 +57,7 @@ export const isChanged = isNewer;
  * (« · … Mo gardés ») and be cut at 400 chars, so a stalled AN download could not be told from a restart (18/12).
  * Error lines come first, in full up to `max`; the last other line follows if there is room.
  */
-export function failureSummary(output, max = 900) {
+export function failureSummary(output, max = 1600) {
   const lines = String(output || '').trim().split('\n').map((l) => l.trim()).filter(Boolean);
   const errors = lines.filter((l) => /✗|Error/.test(l));
   const others = lines.filter((l) => !errors.includes(l)).slice(-1);

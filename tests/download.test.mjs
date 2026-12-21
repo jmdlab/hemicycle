@@ -187,3 +187,56 @@ test('kept bytes of an older version are dropped when the file changed', async (
     srv.close();
   }
 });
+
+/** A server whose ranged answers never send a byte (stall), while a plain request may be served whole. */
+function rangeStallServer({ body, etag = '"v1"', plain = 'whole' }) {
+  const state = { ranged: 0, plain: 0 };
+  const open = new Set();
+  const srv = http.createServer((req, res) => {
+    open.add(res);
+    if (req.headers.range) {
+      state.ranged++;
+      res.writeHead(206, { ETag: etag, 'Content-Range': `bytes ${/\d+/.exec(req.headers.range)[0]}-${body.length - 1}/${body.length}` });
+      return; // headers, then nothing: the stall seen on the AN host
+    }
+    state.plain++;
+    res.writeHead(200, { ETag: etag, 'Content-Length': body.length });
+    if (plain === 'whole') res.end(body);
+    // plain === 'stall': nothing either
+  });
+  const close = () => { for (const r of open) r.socket?.destroy(); srv.close(); };
+  return new Promise((r) => srv.listen(0, '127.0.0.1', () => r({ close, state, url: `http://127.0.0.1:${srv.address().port}/f.zip` })));
+}
+
+test('a kept partial that gets nothing back is retried once from zero (21/12)', async () => {
+  const body = crypto.randomBytes(120_000);
+  const { close, state, url } = await rangeStallServer({ body });
+  try {
+    const got = await downloadResumable(url, {
+      backoffMs: 1, stallMs: 50, freshAfter: 3,
+      resumeFrom: { buf: body.subarray(0, 70_000), validator: '"v1"', total: body.length },
+    });
+    assert.ok(got.buf.equals(body));
+    assert.equal(state.ranged, 3, 'three ranged attempts, then one from zero');
+    assert.equal(state.plain, 1);
+  } finally {
+    close();
+  }
+});
+
+test('when the fresh try does no better, the kept bytes are handed back intact', async () => {
+  const body = crypto.randomBytes(120_000);
+  const { close, state, url } = await rangeStallServer({ body, plain: 'stall' });
+  try {
+    const kept = body.subarray(0, 70_000);
+    const err = await downloadResumable(url, {
+      backoffMs: 1, stallMs: 50, freshAfter: 2, attempts: 6,
+      resumeFrom: { buf: kept, validator: '"v1"', total: body.length },
+    }).catch((e) => e);
+    assert.ok(err instanceof Error);
+    assert.equal(state.plain, 1, 'only one fresh try per call');
+    assert.ok(err.partial && err.partial.buf.equals(kept), 'the 70 000 kept bytes survive');
+  } finally {
+    close();
+  }
+});

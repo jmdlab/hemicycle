@@ -47,6 +47,22 @@ const log = (...a) => {
 };
 const since = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
 
+// One line per download request (offset, address, status, bytes, timings, cache headers): the evidence a failed run
+// used to lose, since poll.log keeps only its last three lines. Disposable; halved past 2 Mo. Off when storage is moved (tests).
+const JOURNAL = process.env.SCRUTIN_STORAGE ? null : new URL('../logs/telechargements.jsonl', import.meta.url);
+function journal(rec) {
+  if (!JOURNAL) return;
+  try {
+    if (fs.existsSync(JOURNAL) && fs.statSync(JOURNAL).size > 2 * 1048576) {
+      const lines = fs.readFileSync(JOURNAL, 'utf8').split('\n');
+      fs.writeFileSync(JOURNAL, lines.slice(Math.floor(lines.length / 2)).join('\n'));
+    }
+    fs.appendFileSync(JOURNAL, `${JSON.stringify(rec)}\n`);
+  } catch {
+    /* evidence only: never fails a download */
+  }
+}
+
 /**
  * Download unless the cached validators say the remote is unchanged.
  * House rule: every external sync is cached, never re-pulled blindly.
@@ -64,7 +80,7 @@ async function sync(source, manifest) {
 
   if (exists && cached && !FORCE) {
     try {
-      const head = await fetch(freshUrl(source.url), { method: 'HEAD', headers: NO_CACHE });
+      const head = await fetch(freshUrl(source.url), { method: 'HEAD', headers: NO_CACHE, signal: AbortSignal.timeout(30_000) });
       const etag = head.headers.get('etag');
       const lastModified = head.headers.get('last-modified');
       if (!isNewer({ etag, lastModified }, cached)) {
@@ -94,6 +110,11 @@ async function sync(source, manifest) {
     dl = await downloadResumable(() => freshUrl(source.url), {
       headers: NO_CACHE,
       resumeFrom,
+      // 25/12: when the cache-busted address brings nothing, ask the plain one (the AN's shared cache); a copy that is
+      // not newer than ours retires it. Every request goes to logs/telechargements.jsonl.
+      fallbackUrl: source.url,
+      acceptFallback: (res) => !(exists && cached && !FORCE) || isNewer({ etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') }, cached),
+      onAttempt: (rec) => journal({ file: source.file, ...rec }),
       // Under daily.mjs's 15-min step timeout, so a slow host ends in a clean failure that keeps the bytes.
       deadlineMs: Math.max(60_000, PART_DEADLINE_MS - (Date.now() - t0)),
       log: (m) => log(`  · ${source.file}: ${m}`),

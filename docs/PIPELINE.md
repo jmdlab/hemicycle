@@ -21,7 +21,9 @@ cards (3 at a time). Each step has its own time limit in `scripts/daily.mjs`.
 ## Downloads (`server/data/download.mjs`)
 The source host often cuts or stalls a transfer. The download resumes by byte range, tied to the same version of the file; a request that receives
 nothing for 30 s is dropped and resumed. After a failure the bytes stay in `<file>.part` with `<file>.part.json`, and the next run continues from
-them. Both files are disposable. `Amendements.json.zip` is read by byte range: only the changed entries are fetched.
+them. Both files are disposable. When the cache-busted address brings nothing for 3 requests in a row, every other request asks the plain
+address (the host's shared cache); a copy that is not newer than ours retires it for the run. Every request is written to
+`logs/telechargements.jsonl` (offset, address, status, bytes, timings, cache headers): read it first when a download fails. `Amendements.json.zip` is read by byte range: only the changed entries are fetched.
 
 ## Caches in `storage/`
 | Folder | Note |

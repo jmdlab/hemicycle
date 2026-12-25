@@ -240,3 +240,97 @@ test('when the fresh try does no better, the kept bytes are handed back intact',
     close();
   }
 });
+
+// 25/12: 2 h 30 of ranged requests on the cache-busted address brought nothing, while requests from zero brought a few Mo.
+test('ranged requests that bring nothing on the first address go to the fallback address (25/12)', async () => {
+  const body = crypto.randomBytes(300_000);
+  const main = await rangeStallServer({ body }); // ranged: headers then nothing
+  const cache = await flakyServer({ body, cut: 1_000_000 }); // the plain address: honours Range + If-Range
+  const seen = [];
+  try {
+    const got = await downloadResumable(main.url, {
+      backoffMs: 1, stallMs: 50, fallbackAfter: 2, fallbackUrl: cache.url,
+      resumeFrom: { buf: body.subarray(0, 70_000), validator: '"v1"', total: body.length },
+      onAttempt: (r) => seen.push(r),
+    });
+    assert.ok(got.buf.equals(body), 'bytes of both addresses make the exact file');
+    assert.equal(main.state.ranged, 2, 'two fruitless ranged attempts, then the fallback');
+    assert.equal(main.state.plain, 0, 'never restarted from zero');
+    assert.equal(cache.state.requests, 1);
+    assert.deepEqual(seen.map((r) => r.via), ['main', 'main', 'fallback']);
+    assert.deepEqual(seen.map((r) => r.from), [70_000, 70_000, 70_000]);
+    assert.equal(seen[2].status, 206);
+    assert.equal(seen[2].got, 230_000);
+    assert.match(seen[0].err, /aucun octet/);
+  } finally {
+    main.close();
+    cache.srv.close();
+  }
+});
+
+test('a fallback address that serves an older copy is retired and costs no byte', async () => {
+  const body = crypto.randomBytes(120_000);
+  const main = await rangeStallServer({ body, plain: 'stall' });
+  const old = await flakyServer({ body: crypto.randomBytes(90_000), etag: '"v0"', cut: 1_000_000 });
+  // flakyServer sends no Last-Modified: a different copy that is not provably newer is never taken.
+  try {
+    const kept = body.subarray(0, 70_000);
+    const err = await downloadResumable(main.url, {
+      backoffMs: 1, stallMs: 50, fallbackAfter: 1, freshAfter: 99, attempts: 6, fallbackUrl: old.url,
+      resumeFrom: { buf: kept, validator: '"v1"', total: body.length },
+    }).catch((e) => e);
+    assert.ok(err instanceof Error, 'the old copy is not returned as the file');
+    assert.equal(old.state.requests, 1, 'asked once, then retired for the call');
+    assert.ok(err.partial.buf.equals(kept), 'the kept bytes survive');
+    assert.equal(err.partial.validator, '"v1"');
+  } finally {
+    main.close();
+    old.srv.close();
+  }
+});
+
+test('a fallback copy the caller declines does not end the download', async () => {
+  const body = crypto.randomBytes(100_000);
+  let mainHits = 0;
+  // First address: two requests cut before any byte, then the whole file.
+  const srv = http.createServer((req, res) => {
+    mainHits++;
+    if (mainHits <= 2) return res.socket.destroy();
+    res.writeHead(200, { ETag: '"v1"', 'Content-Length': body.length });
+    res.end(body);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const stale = await flakyServer({ body: crypto.randomBytes(50_000), etag: '"disk"', cut: 1_000_000 });
+  try {
+    const got = await downloadResumable(`http://127.0.0.1:${srv.address().port}/f.zip`, {
+      backoffMs: 1, fallbackAfter: 1, fallbackUrl: stale.url,
+      acceptFallback: (res) => res.headers.get('etag') !== '"disk"',
+    });
+    assert.ok(got.buf && got.buf.equals(body), 'the file comes from the first address, not null, not the stale copy');
+    assert.equal(stale.state.requests, 1);
+  } finally {
+    srv.close();
+    stale.srv.close();
+  }
+});
+
+test('the deadline ends a request that trickles (the stall guard alone never fires)', async () => {
+  const open = new Set();
+  const srv = http.createServer((req, res) => {
+    open.add(res);
+    res.writeHead(200, { ETag: '"v1"', 'Content-Length': 1_000_000 });
+    const t = setInterval(() => res.write(Buffer.alloc(10)), 20);
+    res.on('close', () => clearInterval(t));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const t0 = Date.now();
+    const err = await downloadResumable(`http://127.0.0.1:${srv.address().port}/f.zip`, { backoffMs: 1, stallMs: 200, deadlineMs: 300 }).catch((e) => e);
+    assert.match(err.message, /échéance/);
+    assert.ok(Date.now() - t0 < 3_000, `stopped near the deadline, took ${Date.now() - t0} ms`);
+    assert.ok(err.partial && err.partial.buf.length > 0, 'what trickled in is handed back');
+  } finally {
+    for (const r of open) r.socket?.destroy();
+    srv.close();
+  }
+});

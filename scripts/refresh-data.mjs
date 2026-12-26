@@ -32,7 +32,7 @@ import { motsPourRecherche } from '../server/amendement.mjs';
 import { buildLawIndex } from '../server/data/law.mjs';
 import { verify } from '../server/data/qa.mjs';
 import { extractBill } from '../server/data/text.mjs';
-import { SOURCES, NO_CACHE, freshUrl, isNewer } from '../server/data/sources.mjs';
+import { SOURCES, NO_CACHE, freshUrl, versionUrl, isNewer } from '../server/data/sources.mjs';
 
 
 const argv = new Set(process.argv.slice(2));
@@ -78,11 +78,13 @@ async function sync(source, manifest) {
     return { ...cached, changed: false, path: dest };
   }
 
+  let remoteLastModified = null; // what the HEAD announced: names the publication for versionUrl()
   if (exists && cached && !FORCE) {
     try {
       const head = await fetch(freshUrl(source.url), { method: 'HEAD', headers: NO_CACHE, signal: AbortSignal.timeout(30_000) });
       const etag = head.headers.get('etag');
       const lastModified = head.headers.get('last-modified');
+      remoteLastModified = lastModified;
       if (!isNewer({ etag, lastModified }, cached)) {
         log(`  · ${source.file}: unchanged (${etag || lastModified}), skipping download`);
         return { ...cached, changed: false, path: dest };
@@ -106,15 +108,19 @@ async function sync(source, manifest) {
   }
   let older = null;
   let dl;
+  // 26/12: the second address is keyed to the publication being fetched (the HEAD's date, else the kept partial's):
+  // one address for every request and every run, so the AN's cache can keep the file and serve the rest by range. It is
+  // asked first, then every other attempt. Date unknown (HEAD failed, nothing kept): the plain address after 3 fruitless
+  // attempts, as before. A copy that is not newer than ours retires it. Every request goes to logs/telechargements.jsonl.
+  const keyed = versionUrl(source.url, remoteLastModified || resumeFrom?.lastModified);
   try {
     dl = await downloadResumable(() => freshUrl(source.url), {
       headers: NO_CACHE,
       resumeFrom,
-      // 25/12: when the cache-busted address brings nothing, ask the plain one (the AN's shared cache); a copy that is
-      // not newer than ours retires it. Every request goes to logs/telechargements.jsonl.
-      fallbackUrl: source.url,
+      fallbackUrl: keyed || source.url,
+      fallbackAfter: keyed ? 0 : 3,
       acceptFallback: (res) => !(exists && cached && !FORCE) || isNewer({ etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') }, cached),
-      onAttempt: (rec) => journal({ file: source.file, ...rec }),
+      onAttempt: (rec) => journal({ file: source.file, ...rec, ...(rec.via === 'fallback' ? { adresse: keyed ? keyed.slice(keyed.indexOf('?')) : 'simple' } : {}) }),
       // Under daily.mjs's 15-min step timeout, so a slow host ends in a clean failure that keeps the bytes.
       deadlineMs: Math.max(60_000, PART_DEADLINE_MS - (Date.now() - t0)),
       log: (m) => log(`  · ${source.file}: ${m}`),

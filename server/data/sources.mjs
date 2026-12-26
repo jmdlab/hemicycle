@@ -12,6 +12,18 @@ export const NO_CACHE = { 'Cache-Control': 'no-cache' };
 export const freshUrl = (url) => `${url}?nc=${Date.now()}`;
 
 /**
+ * The archive URL keyed to ONE publication (its Last-Modified), or null when the date does not parse.
+ * 26/12: a throwaway address is new to the AN's cache at every request, and a ranged request on it brought nothing
+ * 179 times out of 188 over two outages, while the plain address served the previous publication for about six hours.
+ * This address is the same for every request and every run of one publication, so the cache can keep the file and
+ * serve the rest by range; it cannot hold an older copy, because nobody could ask for it before that publication existed.
+ */
+export function versionUrl(url, lastModified) {
+  const t = Date.parse(lastModified || '');
+  return Number.isFinite(t) ? `${url}?v=${Math.floor(t / 1000)}` : null;
+}
+
+/**
  * Is the remote copy newer than the one we hold? Last-Modified decides when both parse;
  * otherwise a different ETag counts. A remote that failed (null) is never newer.
  */

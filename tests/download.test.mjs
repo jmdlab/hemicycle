@@ -334,3 +334,52 @@ test('the deadline ends a request that trickles (the stall guard alone never fir
     srv.close();
   }
 });
+
+// 26/12: the plain address served the previous publication for six hours, so it was retired at each run and every
+// ranged request went to a throwaway address the AN's cache had never seen. An address keyed to the publication is
+// asked first: the first request makes the cache fetch the file (we may get nothing), the next ones are served by range.
+test('an address keyed to the publication is asked first and serves the rest once the cache holds it (26/12)', async () => {
+  const body = crypto.randomBytes(300_000);
+  const main = await rangeStallServer({ body, plain: 'stall' }); // throwaway address: nothing, ranged or not
+  const state = { requests: 0 };
+  const open = new Set();
+  const cache = http.createServer((req, res) => {
+    open.add(res);
+    state.requests++;
+    const start = Number(/^bytes=(\d+)-$/.exec(req.headers.range || '')?.[1] || 0);
+    const headers = { ETag: '"v1"', 'Last-Modified': 'Fri, 25 Dec 2026 23:26:50 GMT' };
+    if (start > 0) headers['Content-Range'] = `bytes ${start}-${body.length - 1}/${body.length}`;
+    res.writeHead(start > 0 ? 206 : 200, { ...headers, 'Content-Length': body.length - start });
+    if (state.requests === 1) return; // cache miss: it is fetching the file, the client sees headers then nothing
+    res.end(body.subarray(start)); // held by the cache: served at once, by range
+  });
+  await new Promise((r) => cache.listen(0, '127.0.0.1', r));
+  const seen = [];
+  try {
+    const got = await downloadResumable(main.url, {
+      backoffMs: 1, stallMs: 50, fallbackAfter: 0, fallbackUrl: `http://127.0.0.1:${cache.address().port}/f.zip?v=1798241210`,
+      resumeFrom: { buf: body.subarray(0, 70_000), validator: '"v1"', total: body.length, lastModified: 'Fri, 25 Dec 2026 23:26:50 GMT' },
+      onAttempt: (r) => seen.push(r),
+    });
+    assert.ok(got.buf.equals(body), 'kept bytes + the range served by the cache make the exact file');
+    assert.deepEqual(seen.map((r) => r.via), ['fallback', 'main', 'fallback'], 'keyed address first, then every other attempt');
+    assert.deepEqual(seen.map((r) => r.from), [70_000, 70_000, 70_000], 'never restarted from zero');
+    assert.equal(seen[2].got, 230_000);
+    assert.equal(typeof seen[2].firstByteMs, 'number', 'time to the first body byte is recorded');
+    assert.equal(seen[0].firstByteMs, undefined, 'no byte, no first-byte time');
+  } finally {
+    main.close();
+    for (const r of open) r.socket?.destroy();
+    cache.close();
+  }
+});
+
+test('versionUrl: one address per publication, none when the date is unknown', async () => {
+  const { versionUrl } = await import('../server/data/sources.mjs');
+  const u = 'https://example.org/a/Scrutins.json.zip';
+  assert.equal(versionUrl(u, 'Fri, 25 Dec 2026 23:26:50 GMT'), `${u}?v=1798241210`);
+  assert.equal(versionUrl(u, 'Fri, 25 Dec 2026 23:26:50 GMT'), versionUrl(u, 'Fri, 25 Dec 2026 23:26:50 GMT'), 'same at every request and run');
+  assert.notEqual(versionUrl(u, 'Fri, 25 Dec 2026 17:26:48 GMT'), versionUrl(u, 'Fri, 25 Dec 2026 23:26:50 GMT'));
+  assert.equal(versionUrl(u, null), null);
+  assert.equal(versionUrl(u, 'pas une date'), null);
+});

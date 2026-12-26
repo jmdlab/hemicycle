@@ -25,6 +25,11 @@
  * older (or that `accept` declines) retires it for the call. A restart from zero on the same version keeps the larger
  * set of bytes aside. The deadline now also aborts a request in flight (a trickle could outlive it), and `onAttempt`
  * receives one record per request so the next outage leaves evidence.
+ *
+ * 26/12: same outage again, and the plain URL was no help: it served the previous publication each time (retired 4
+ * runs out of 4). The caller now passes as `fallbackUrl` an address keyed to the publication, with `fallbackAfter: 0`
+ * so it is asked first and then every other attempt. Each record also carries `firstByteMs` (request → first body
+ * byte): the figure that tells a cache refetching the file from its start from a dead transfer.
  */
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,7 +46,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * @param {number} [opts.backoffMs] base pause between attempts (doubles, capped at 8×)
  * @param {(res: Response) => boolean} [opts.accept] called on every full (200) response; false = stop (body cancelled)
  * @param {string} [opts.fallbackUrl] second address for the same file (the plain, cacheable URL), tried when the first one stalls
- * @param {number} [opts.fallbackAfter] consecutive attempts without new bytes before the fallback is tried
+ * @param {number} [opts.fallbackAfter] consecutive attempts without new bytes before the fallback is tried (0 = the fallback is asked first)
  * @param {Record<string,string>} [opts.fallbackHeaders] headers for fallback requests (default: none)
  * @param {(res: Response) => boolean} [opts.acceptFallback] same question for a full answer of the fallback (default: `accept`); false = fallback retired, the download goes on
  * @param {(rec: object) => void} [opts.onAttempt] one record per request: offset, address used, status, bytes, timings, cache headers, error
@@ -246,6 +251,7 @@ export async function downloadResumable(url, opts = {}) {
     try {
       for await (const chunk of res.body) {
         arm();
+        if (rec.firstByteMs === undefined) rec.firstByteMs = Date.now() - rec.t0;
         chunks.push(Buffer.from(chunk));
         have += chunk.length;
         rec.got += chunk.length;

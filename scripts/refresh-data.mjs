@@ -32,13 +32,13 @@ import { motsPourRecherche } from '../server/amendement.mjs';
 import { buildLawIndex } from '../server/data/law.mjs';
 import { verify } from '../server/data/qa.mjs';
 import { extractBill } from '../server/data/text.mjs';
-import { SOURCES, NO_CACHE, freshUrl, versionUrl, isNewer } from '../server/data/sources.mjs';
+import { SOURCES, NO_CACHE, DOWNLOAD_DEADLINE_MS, freshUrl, versionUrl, isNewer } from '../server/data/sources.mjs';
 
 
 const argv = new Set(process.argv.slice(2));
 const FORCE = argv.has('--force');
 const SKIP_DOWNLOAD = argv.has('--skip-download');
-const PART_DEADLINE_MS = 12 * 60_000; // whole run, all archives: under daily.mjs's 15-min step timeout
+const PART_DEADLINE_MS = DOWNLOAD_DEADLINE_MS; // whole run, all archives: under daily.mjs's step timeout (sources.mjs)
 const QUIET = argv.has('--quiet');
 
 const t0 = Date.now();
@@ -110,18 +110,22 @@ async function sync(source, manifest) {
   let dl;
   // 26/12: the second address is keyed to the publication being fetched (the HEAD's date, else the kept partial's):
   // one address for every request and every run, so the AN's cache can keep the file and serve the rest by range. It is
-  // asked first, then every other attempt. Date unknown (HEAD failed, nothing kept): the plain address after 3 fruitless
-  // attempts, as before. A copy that is not newer than ours retires it. Every request goes to logs/telechargements.jsonl.
+  // asked every other attempt after one fruitless request (its first 3 requests, 26/12 03:05Z, brought nothing: the
+  // journal's `adresse` + `firstByteMs` will say whether it ever helps). Date unknown (HEAD failed, nothing kept): the
+  // plain address after 3 fruitless attempts, as before. A copy that is not newer than ours retires it.
+  // A kept partial goes back to zero after 2 fruitless ranged requests, not 6: the request from zero is the one that
+  // brings bytes on this host (10 times out of 10), and 6 stalls cost 3 of the run's minutes.
   const keyed = versionUrl(source.url, remoteLastModified || resumeFrom?.lastModified);
   try {
     dl = await downloadResumable(() => freshUrl(source.url), {
       headers: NO_CACHE,
       resumeFrom,
       fallbackUrl: keyed || source.url,
-      fallbackAfter: keyed ? 0 : 3,
+      fallbackAfter: keyed ? 1 : 3,
+      freshAfter: 2,
       acceptFallback: (res) => !(exists && cached && !FORCE) || isNewer({ etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') }, cached),
       onAttempt: (rec) => journal({ file: source.file, ...rec, ...(rec.via === 'fallback' ? { adresse: keyed ? keyed.slice(keyed.indexOf('?')) : 'simple' } : {}) }),
-      // Under daily.mjs's 15-min step timeout, so a slow host ends in a clean failure that keeps the bytes.
+      // Under daily.mjs's step timeout, so a slow host ends in a clean failure that keeps the bytes.
       deadlineMs: Math.max(60_000, PART_DEADLINE_MS - (Date.now() - t0)),
       log: (m) => log(`  · ${source.file}: ${m}`),
       // A cache node can still hand back an older copy than the one on disk: keep ours.

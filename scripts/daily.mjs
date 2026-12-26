@@ -18,6 +18,7 @@ import path from 'node:path';
 import fssync from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { stepFailure } from '../server/data/step-failure.mjs';
+import { OPEN_DATA_STEP_TIMEOUT_MS } from '../server/data/sources.mjs';
 
 const execFileP = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,7 +46,7 @@ log('— pipeline quotidienne —');
 
 // The data pull must succeed before anything downstream is worth running: with
 // a stale index, pregeneration would just re-confirm what is already on disk.
-const refreshed = await step('open data', 'refresh-data.mjs');
+const refreshed = await step('open data', 'refresh-data.mjs', [], OPEN_DATA_STEP_TIMEOUT_MS);
 if (!refreshed) {
   log('✗ arrêt : sans données à jour, la suite n’aurait rien de neuf à produire');
   process.exit(1);

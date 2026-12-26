@@ -37,6 +37,16 @@ export function isNewer(remote, cached) {
   if (remote.etag && cached.etag) return remote.etag !== cached.etag;
   return true;
 }
+/**
+ * Time budget of the archive download (whole refresh-data run) and of the pipeline step that runs it.
+ * 26/12: the host served the 32,4 Mo scrutins archive at 28,5 ko/s in one uncut request, and the 12-min budget stopped
+ * it at 16,5 Mo, run after run (at that speed the file needs 19 min; the ranged resume of the kept half brought nothing).
+ * 26 min covers that speed; the step keeps 4 min to save the bytes and rebuild the indexes. The poll holds the shared
+ * lock meanwhile: the backfills skip their turn, as they do during any pipeline run.
+ */
+export const DOWNLOAD_DEADLINE_MS = 26 * 60_000;
+export const OPEN_DATA_STEP_TIMEOUT_MS = 30 * 60_000;
+
 const BASE = 'https://data.assemblee-nationale.fr/static/openData/repository/17';
 export const SOURCES = [
   { key: 'scrutins', file: 'Scrutins.json.zip', url: `${BASE}/loi/scrutins/Scrutins.json.zip` },

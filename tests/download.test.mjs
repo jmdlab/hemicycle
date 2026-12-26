@@ -383,3 +383,17 @@ test('versionUrl: one address per publication, none when the date is unknown', a
   assert.equal(versionUrl(u, null), null);
   assert.equal(versionUrl(u, 'pas une date'), null);
 });
+
+// 26/12: one uncut request ran 578 s at 28,5 ko/s and the 12-min budget stopped it at 16,5 of 32,4 Mo, four runs in a row.
+test('the download budget covers the scrutins archive at the slowest speed seen, inside its step and the poll', async () => {
+  const { DOWNLOAD_DEADLINE_MS, OPEN_DATA_STEP_TIMEOUT_MS } = await import('../server/data/sources.mjs');
+  const fs = await import('node:fs');
+  const needed = (32_366_141 / 28_500) * 1000; // ms for the whole file at 28,5 ko/s
+  assert.ok(DOWNLOAD_DEADLINE_MS >= needed + 5 * 60_000, `budget ${DOWNLOAD_DEADLINE_MS / 60_000} min < ${(needed / 60_000).toFixed(1)} min + 5 min of lead-in`);
+  assert.ok(OPEN_DATA_STEP_TIMEOUT_MS >= DOWNLOAD_DEADLINE_MS + 3 * 60_000, 'the step outlives the download: bytes saved, indexes rebuilt');
+  const poll = fs.readFileSync(new URL('../scripts/poll.mjs', import.meta.url), 'utf8');
+  const pollTimeout = Number(/timeout: ([\d_]+),\s*\n\s*maxBuffer: 32/.exec(poll)[1].replaceAll('_', ''));
+  assert.ok(pollTimeout >= OPEN_DATA_STEP_TIMEOUT_MS + 15 * 60_000, 'the poll leaves the rest of the pipeline 15 min');
+  const daily = fs.readFileSync(new URL('../scripts/daily.mjs', import.meta.url), 'utf8');
+  assert.match(daily, /step\('open data', 'refresh-data\.mjs', \[\], OPEN_DATA_STEP_TIMEOUT_MS\)/);
+});

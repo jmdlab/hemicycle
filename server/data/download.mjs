@@ -27,8 +27,8 @@
  * receives one record per request so the next outage leaves evidence.
  *
  * 26/12: same outage again, and the plain URL was no help: it served the previous publication each time (retired 4
- * runs out of 4). The caller now passes as `fallbackUrl` an address keyed to the publication, with `fallbackAfter: 0`
- * so it is asked first and then every other attempt. Each record also carries `firstByteMs` (request → first body
+ * runs out of 4). The caller now passes as `fallbackUrl` an address keyed to the publication (`fallbackAfter: 0` asks
+ * it first). The real stop that night was the caller's 12-min deadline on a 19-min transfer: see sources.mjs. Each record also carries `firstByteMs` (request → first body
  * byte): the figure that tells a cache refetching the file from its start from a dead transfer.
  */
 
